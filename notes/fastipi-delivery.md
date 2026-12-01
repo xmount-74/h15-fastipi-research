@@ -59,21 +59,31 @@ Snapshots the pending word into w21, then for each set bit `ldclr`s it from
 `+0x42c` and calls its handler. Dispatched signal bits (from the `tbnz w21,#n`
 chain at ~0x3401900): 5, 6, 7, 8, 9, 10, 12, 19, 25, 26.
 
-### Bit 2 = deferred-group pending-summary bit (RESOLVED)
-Bits [0,1,2] are a separate low group; **bit 2 is a pending summary, not a
-dispatchable signal.** Gate logic at 0x34017f4 (entry) and 0x34018a0:
-- `ldr w,[cpu_data+0x4c] ; tbz w,#2,skip` — bit 2 clear ⇒ nothing pending, return.
-- bit 2 set ⇒ extract low 3 bits (`and w,w,#7`), dispatch via handler at
-  **0x34439ec**, then clear the low 3 bits (`and w,w,#~7`, or bit 2 alone `#~4`).
+### Bit 2 = low-group gate bit (PARTIALLY CHARACTERIZED)
+Bits [0..4] form a low group separate from the dispatched signals (bits 5-26).
+Bit 2 is tested as a gate, never dispatched:
+- Gate at 0x34017f4 and 0x34018a0: `ldr w,[cpu_data+0x4c]; tbz w,#2,skip`.
+  Bit 2 clear ⇒ nothing to do, return/skip. Bit 2 set ⇒ extract low bits
+  (`and w,w,#7`) and call the drainer at 0x34439ec, then clear low bits.
+- Drainer at 0x34439ec (disassembled): masks interrupts (`msr daifset,#7`),
+  clears the low 5 bits of the shadow (`and w9,w9,#~0x1f; str [cpu_data+0x4c]`),
+  resets a per-CPU deadline to -1 (`str #-1,[x20,#0x148]`). Uses **no c15/IPI
+  system registers** — only `tpidr_el1` and `daif`.
 
-Consequence: there is **no dedicated bit-2 writer**. Bit 2 is raised by the
-deferred-signal poster (an `ldset` on `+0x42c` whose mask includes bit 2) and
-cleared when the group is drained. This corrects the earlier "find the bit-2
-setter" premise.
+Two corrections to earlier guesses (do not treat bit 2 as resolved):
+- The drainer is **not** a FastIPI-hardware path; it reads as a software
+  deferred-AST / preemption drainer. The earlier "deferred-IPI" hypothesis is
+  **not supported** by its code.
+- The bit-2 **setter is unidentified**: a whole-image scan finds *no*
+  plain-immediate LSE atomic (`mov #m; ldset [+0x42c]`) whose mask includes
+  bit 2. Bit 2 is therefore raised with a computed mask, or only in the shadow
+  via the 0x347xxxx register-form OR writers, or from the IPI-receive path
+  translating `IPI_SR` (C1_1) — all untested.
 
 ### Open
-- Identify handler 0x34439ec to name the low group. *Hypothesis (unconfirmed):*
-  deferred-IPI delivery, tied to `IPI_CR_EL1` (S3_5_C15_C3_1).
-- Enumerate posters with `scripts/scan-field-stores.py --add-off 0x42c --bit 2`.
-- Still private / unresolved: `SET_PIO_ONLY_REGISTERS` contents and
-  `S3_5_C15_C5_0`'s purpose.
+- Find the bit-2 setter: (a) the 0x347xxxx register-form shadow writers — what
+  feeds `w10` in `orr w8,w10,w8; str [+0x4c]`; (b) the fast-IPI receive path that
+  reads `IPI_SR` = S3_5_C15_C1_1.
+- Whether the +0x42c/+0x4c signal word relates to FastIPI at all beyond bits
+  5-26 is unproven; the low group may be unrelated software AST state.
+- Still private / unresolved: `SET_PIO_ONLY_REGISTERS` contents, `S3_5_C15_C5_0`.
