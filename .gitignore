@@ -1,0 +1,10 @@
+# Never commit firmware / large binaries
+*.bin
+*.kc
+*.ipsw
+*.im4p
+disassembly/raw/
+
+# Python
+__pycache__/
+*.pyc
