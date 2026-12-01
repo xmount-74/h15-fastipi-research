@@ -184,36 +184,41 @@ def scan_add_sites(data, off, want_bit, nwin, start, end):
         begin = max(0, site - 8)
         chunk = data[begin:site + nwin * 4]
         hits = []
+        regimm = {}   # reg name -> last immediate loaded by mov/movz
         for insn in md.disasm(chunk, begin):
             mark = "  <== add" if insn.address == site else ""
             print(f"    0x{insn.address:x}:\t{insn.mnemonic}\t{insn.op_str}{mark}")
-            is_atomic = insn.mnemonic.startswith(ATOMIC_PREFIXES)
-            uses_ptr = f"[{ptr}" in insn.op_str or f" {ptr}," in insn.op_str \
-                or insn.op_str.endswith(ptr)
-            if is_atomic and uses_ptr:
-                hits.append((insn.address, insn.mnemonic, insn.op_str))
-            if bitmask is not None and insn.mnemonic in ("mov", "movz", "orr",
-                                                         "eor", "movn"):
-                for tok in insn.op_str.replace(",", " ").split():
-                    if tok.startswith("#"):
-                        try:
-                            if int(tok[1:], 0) & bitmask:
-                                hits.append((insn.address, insn.mnemonic,
-                                             insn.op_str + "  <-- bit set"))
-                        except ValueError:
-                            pass
+            ops = insn.op_str.replace(",", " ").replace("[", " ") \
+                .replace("]", " ").split()
+            if insn.mnemonic in ("mov", "movz") and len(ops) >= 2 \
+                    and ops[1].startswith("#"):
+                try:
+                    regimm[ops[0]] = int(ops[1][1:], 0)
+                except ValueError:
+                    pass
+            # LSE atomic whose address register is our computed pointer xRd.
+            if insn.mnemonic.startswith(ATOMIC_PREFIXES) and ptr in ops:
+                mask_reg = ops[0]                      # Ws = value OR'd/clr'd
+                mval = regimm.get(mask_reg)
+                touches = (bitmask is None) or (mval is not None
+                                                and (mval & bitmask))
+                if touches:
+                    kind = ("set" if insn.mnemonic.startswith("ldset")
+                            else "clr" if insn.mnemonic.startswith("ldclr")
+                            else insn.mnemonic)
+                    mtxt = f"#0x{mval:x}" if mval is not None else "<reg>"
+                    hits.append((insn.address, insn.mnemonic, kind, mtxt))
         if hits:
             flagged_sites.append((site, hits))
     print(f"\n==== {total} `add #0x{off:x}` site(s) ====")
     if want_bit is not None:
-        print(f"sites with an atomic on the pointer or a mask touching "
-              f"bit {want_bit}:")
+        print(f"sites whose atomic mask touches bit {want_bit} "
+              f"(set = ldset/raise, clr = ldclr/consume):")
         if not flagged_sites:
-            print("  none — widen --window")
+            print("  none — mask may be computed (not a plain mov); widen --window")
         for site, hits in flagged_sites:
-            print(f"  0x{site:08x}:")
-            for addr, mn, ops in hits:
-                print(f"      0x{addr:x}:\t{mn}\t{ops}")
+            for addr, mn, kind, mtxt in hits:
+                print(f"  0x{addr:08x}  {kind.upper():3}  {mn} mask={mtxt}")
 
 
 def main(argv=None):
