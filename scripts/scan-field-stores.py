@@ -157,6 +157,57 @@ def disasm_window(data, hit_off, rn, rt, want_bit, nwin, base_off):
     return lines, flagged, base_loaded
 
 
+def parse_sysreg(spec: str):
+    """'s3_5_c15_c0_0' -> (op0, op1, crn, crm, op2)."""
+    p = spec.lower().split("_")
+    if len(p) != 5:
+        raise ValueError("sysreg spec: s<op0>_<op1>_c<CRn>_c<CRm>_<op2>")
+    op0 = int(p[0].lstrip("s"))
+    op1 = int(p[1])
+    crn = int(p[2].lstrip("c"))
+    crm = int(p[3].lstrip("c"))
+    op2 = int(p[4])
+    return op0, op1, crn, crm, op2
+
+
+def sysreg_matchers(spec: str):
+    """Return [(label, match, mask)] for MRS (read) and MSR (write) of spec.
+    Encoding: 1101010100 L op0[2] op1[3] CRn[4] CRm[4] op2[3] Rt[5]."""
+    op0, op1, crn, crm, op2 = parse_sysreg(spec)
+    common = (0x354 << 22) | (op0 << 19) | (op1 << 16) | (crn << 12) \
+        | (crm << 8) | (op2 << 5)
+    mrs = (common | (1 << 21)) & 0xFFFFFFFF      # L=1, read into Rt
+    msr = common & 0xFFFFFFFF                     # L=0, write from Rt
+    return [("MRS", mrs, 0xFFFFFFE0), ("MSR", msr, 0xFFFFFFE0)]
+
+
+def scan_sysreg(data, spec, nwin, start, end):
+    try:
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    except ImportError:
+        print("    (install capstone: pip install capstone)")
+        return
+    md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    matchers = sysreg_matchers(spec)
+    end = min(end, len(data) - (len(data) % 4))
+    start -= start % 4
+    total = 0
+    for off in range(start, end, 4):
+        w = int.from_bytes(data[off:off + 4], "little")
+        for label, match, mask in matchers:
+            if (w & mask) == match:
+                total += 1
+                print(f"\n# 0x{off:08x}  {label} {spec}  (Rt=x{w & 0x1F})")
+                begin = max(0, off - (nwin // 2) * 4)
+                chunk = data[begin:off + (nwin // 2) * 4 + 4]
+                for insn in md.disasm(chunk, begin):
+                    mark = "  <==" if insn.address == off else ""
+                    print(f"    0x{insn.address:x}:\t{insn.mnemonic}\t"
+                          f"{insn.op_str}{mark}")
+                break
+    print(f"\n==== {total} access(es) to {spec} ====")
+
+
 def scan_add_sites(data, off, want_bit, nwin, start, end):
     """Find `add xD, xN, #off` sites and show a forward window so the LSE
     atomic on that address (and the mov/orr that loads its mask reg) are
@@ -242,6 +293,9 @@ def main(argv=None):
     p.add_argument("--add-off", type=lambda s: int(s, 0), default=None,
                    help="instead of store scan: find `add xD,xN,#this` sites "
                         "and show the LSE atomic + mask that follow (e.g. 0x42c)")
+    p.add_argument("--sysreg", default=None,
+                   help="instead of store scan: find MRS/MSR of this system "
+                        "register and show a window (e.g. s3_5_c15_c0_0)")
     p.add_argument("--no-disasm", action="store_true")
     p.add_argument("--selftest", action="store_true")
     args = p.parse_args(argv)
@@ -253,6 +307,10 @@ def main(argv=None):
 
     with open(args.binary, "rb") as f:
         data = f.read()
+
+    if args.sysreg is not None:
+        scan_sysreg(data, args.sysreg, args.window, args.start, args.end)
+        return 0
 
     if args.add_off is not None:
         want_bit = None if args.bit < 0 else args.bit
