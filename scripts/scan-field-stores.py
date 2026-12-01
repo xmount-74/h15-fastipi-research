@@ -48,8 +48,30 @@ def byte_store_match(off: int):
     return base & 0xFFFFFFFF, 0xFFFFFC00
 
 
+def add_imm_match(off: int):
+    """ADD Xd, Xn, #off (64-bit, no shift). Returns (match, mask).
+    Used to locate `add xD, xN, #off` sites that form the address of an
+    in-struct word later hit by an LSE atomic (ldset/ldclr/...)."""
+    if off >= (1 << 12):
+        raise ValueError("imm12 range (no-shift add only)")
+    base = (0x244 << 22) | (off << 10)       # 0b1_0_0_10001_00 = 0x244
+    return base & 0xFFFFFFFF, 0xFFFFFC00
+
+
+# LSE atomic read-modify-write mnemonics (capstone emits size/order suffixes).
+ATOMIC_PREFIXES = (
+    "ldset", "ldclr", "ldeor", "ldadd", "ldsmax", "ldsmin", "ldumax", "ldumin",
+    "swp", "cas", "stset", "stclr", "steor", "stadd", "stsmax", "stsmin",
+    "stumax", "stumin",
+)
+
+
 def decode_rn_rt(w: int):
     return (w >> 5) & 0x1F, w & 0x1F
+
+
+def decode_add_rd_rn(w: int):
+    return w & 0x1F, (w >> 5) & 0x1F   # Rd, Rn
 
 
 def iter_hits(data: bytes, matchers, start: int, end: int):
@@ -135,6 +157,65 @@ def disasm_window(data, hit_off, rn, rt, want_bit, nwin, base_off):
     return lines, flagged, base_loaded
 
 
+def scan_add_sites(data, off, want_bit, nwin, start, end):
+    """Find `add xD, xN, #off` sites and show a forward window so the LSE
+    atomic on that address (and the mov/orr that loads its mask reg) are
+    visible. Flags atomics touching the computed pointer and any mask with
+    the target bit set."""
+    try:
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    except ImportError:
+        print("    (install capstone: pip install capstone)")
+        return
+    md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    match, mask = add_imm_match(off)
+    bitmask = (1 << want_bit) if want_bit is not None else None
+    end = min(end, len(data) - (len(data) % 4))
+    start -= start % 4
+    total, flagged_sites = 0, []
+    for site in range(start, end, 4):
+        w = int.from_bytes(data[site:site + 4], "little")
+        if (w & mask) != match:
+            continue
+        total += 1
+        rd, rn = decode_add_rd_rn(w)
+        ptr = f"x{rd}"
+        print(f"\n# 0x{site:08x}  add x{rd}, x{rn}, #0x{off:x}")
+        begin = max(0, site - 8)
+        chunk = data[begin:site + nwin * 4]
+        hits = []
+        for insn in md.disasm(chunk, begin):
+            mark = "  <== add" if insn.address == site else ""
+            print(f"    0x{insn.address:x}:\t{insn.mnemonic}\t{insn.op_str}{mark}")
+            is_atomic = insn.mnemonic.startswith(ATOMIC_PREFIXES)
+            uses_ptr = f"[{ptr}" in insn.op_str or f" {ptr}," in insn.op_str \
+                or insn.op_str.endswith(ptr)
+            if is_atomic and uses_ptr:
+                hits.append((insn.address, insn.mnemonic, insn.op_str))
+            if bitmask is not None and insn.mnemonic in ("mov", "movz", "orr",
+                                                         "eor", "movn"):
+                for tok in insn.op_str.replace(",", " ").split():
+                    if tok.startswith("#"):
+                        try:
+                            if int(tok[1:], 0) & bitmask:
+                                hits.append((insn.address, insn.mnemonic,
+                                             insn.op_str + "  <-- bit set"))
+                        except ValueError:
+                            pass
+        if hits:
+            flagged_sites.append((site, hits))
+    print(f"\n==== {total} `add #0x{off:x}` site(s) ====")
+    if want_bit is not None:
+        print(f"sites with an atomic on the pointer or a mask touching "
+              f"bit {want_bit}:")
+        if not flagged_sites:
+            print("  none — widen --window")
+        for site, hits in flagged_sites:
+            print(f"  0x{site:08x}:")
+            for addr, mn, ops in hits:
+                print(f"      0x{addr:x}:\t{mn}\t{ops}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -153,6 +234,9 @@ def main(argv=None):
     p.add_argument("--start", type=lambda s: int(s, 0), default=0)
     p.add_argument("--end", type=lambda s: int(s, 0), default=1 << 62)
     p.add_argument("--word-only", action="store_true", help="skip STRB")
+    p.add_argument("--add-off", type=lambda s: int(s, 0), default=None,
+                   help="instead of store scan: find `add xD,xN,#this` sites "
+                        "and show the LSE atomic + mask that follow (e.g. 0x42c)")
     p.add_argument("--no-disasm", action="store_true")
     p.add_argument("--selftest", action="store_true")
     args = p.parse_args(argv)
@@ -164,6 +248,12 @@ def main(argv=None):
 
     with open(args.binary, "rb") as f:
         data = f.read()
+
+    if args.add_off is not None:
+        want_bit = None if args.bit < 0 else args.bit
+        scan_add_sites(data, args.add_off, want_bit, args.window,
+                       args.start, args.end)
+        return 0
 
     matchers = [("STR ", word_store_match(args.offset))]
     if not args.word_only:
